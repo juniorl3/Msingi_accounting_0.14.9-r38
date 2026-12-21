@@ -1,0 +1,124 @@
+# Msingi CI and Release: runs the tests, builds the installers and publishes a GitHub Release when a version tag is pushed (for example v0.14.8-r37).
+# Windows and macOS Intel are required. macOS Apple Silicon is optional: GitHub's arm64 Mac runners are sometimes unavailable
+# ("The job was not acquired by Runner of type hosted"), and that must not block the release. If it is missing, use "Re-run all jobs"
+# later and the release is updated with the file (the release step only adds files, it never removes them). The installers are NOT code signed.
+name: Msingi CI and Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: msingi-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    name: Quality checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux libraries for the Rust tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install npm packages
+        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+      - run: npx tsc --noEmit -p .
+      - run: npm test
+      - run: npm run test:e2e
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+  release-build:
+    name: Build ${{ matrix.name }}
+    needs: quality
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: msingi-mac-intel
+          - name: macOS Apple Silicon
+            os: macos-14
+            target: aarch64-apple-darwin
+            artifact: msingi-mac-apple-silicon
+            optional: true
+          - name: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: msingi-windows
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.optional == true }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install npm packages
+        shell: bash
+        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+      - name: Build installer
+        shell: bash
+        run: npm run tauri build -- --target ${{ matrix.target }}
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir -p installers
+          B="src-tauri/target/${{ matrix.target }}/release/bundle"
+          find "$B" -type f \( -name "*.dmg" -o -name "*-setup.exe" -o -name "*.msi" \) -exec cp {} installers/ \;
+          ls -la installers
+          test -n "$(ls installers)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: installers/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [quality, release-build]
+    # Runs when the tests passed and at least Windows and Intel built, even if the optional Apple Silicon build failed or never started.
+    if: ${{ !cancelled() && needs.quality.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-installers
+          merge-multiple: true
+        continue-on-error: true
+      - name: Check the required installers exist
+        run: |
+          ls -la dist-installers || true
+          ls dist-installers/*.exe >/dev/null 2>&1 || { echo "No Windows installer: not publishing."; exit 1; }
+          ls dist-installers/*.dmg >/dev/null 2>&1 || { echo "No Mac installer: not publishing."; exit 1; }
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          NOTE="Installers are not code signed. If there is no Apple Silicon (aarch64) .dmg, GitHub had no runner available: use Re-run all jobs later and it is added here."
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Msingi Accounting $TAG" --notes "$NOTE"
+          gh release upload "$TAG" dist-installers/* --repo "$GITHUB_REPOSITORY" --clobber

@@ -1,0 +1,11 @@
+import assert from "node:assert/strict";
+import { safetyReminders } from "../src/safetyLogic.ts";
+const now = new Date("2026-12-09T12:00:00Z"), ago = (d: number) => new Date(now.getTime() - d * 86400000);
+const ids = (o: Partial<Parameters<typeof safetyReminders>[0]>) => safetyReminders({ hasRecoveryCode: true, activeOwners: 2, lastCloudCopy: ago(1), lastTestRestore: ago(10), now, ...o }).map(r => r.id);
+assert.deepEqual(ids({}), [], "all in order: no nagging");
+assert.deepEqual(ids({ hasRecoveryCode: false }), ["recovery"]);
+assert.deepEqual(ids({ activeOwners: 1 }), ["second-owner"]);
+assert.deepEqual(ids({ lastCloudCopy: null }), ["cloud-copy"]); assert.deepEqual(ids({ lastCloudCopy: ago(6) }), []); assert.deepEqual(ids({ lastCloudCopy: ago(7) }), ["cloud-copy"]);
+assert.deepEqual(ids({ lastTestRestore: null }), ["test-restore"]); assert.deepEqual(ids({ lastTestRestore: ago(89) }), []); assert.deepEqual(ids({ lastTestRestore: ago(90) }), ["test-restore"]);
+assert.deepEqual(ids({ hasRecoveryCode: false, activeOwners: 1, lastCloudCopy: null, lastTestRestore: null }), ["recovery", "second-owner", "cloud-copy", "test-restore"]);
+console.log("safety tests passed");
